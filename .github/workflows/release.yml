@@ -1,0 +1,88 @@
+name: Publicar Release
+
+# Cria a Release do Nexus no GitHub com o APK assinado anexado.
+# Uso: aba Actions > "Publicar Release" > Run workflow > digite a versão (ex.: 2.1.2) e as novidades.
+# Antes disso, o nexus-project.zip da versão já deve estar no repositório (branch main).
+
+on:
+  workflow_dispatch:
+    inputs:
+      versao:
+        description: "Versão a publicar, igual à do nexus-project.zip (ex.: 2.1.2)"
+        required: true
+      notas:
+        description: "Novidades desta versão (aparecem no Nexus ao atualizar)"
+        required: true
+        default: "Melhorias e correções."
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      # Mesma chave fixa do build.yml (Secrets do repositório).
+      - name: Preparar a chave de assinatura
+        env:
+          NEXUS_KEYSTORE_B64: ${{ secrets.NEXUS_KEYSTORE_B64 }}
+          NEXUS_KEY_PASSWORD: ${{ secrets.NEXUS_KEY_PASSWORD }}
+        run: |
+          if [ -z "$NEXUS_KEYSTORE_B64" ] || [ -z "$NEXUS_KEY_PASSWORD" ]; then
+            echo "::error::Faltam os Secrets NEXUS_KEYSTORE_B64 e/ou NEXUS_KEY_PASSWORD (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+          echo "$NEXUS_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/nexus-release.keystore"
+          keytool -list -keystore "$RUNNER_TEMP/nexus-release.keystore" -storepass "$NEXUS_KEY_PASSWORD" > /dev/null \
+            || { echo "::error::A chave ou a senha dos Secrets não confere."; exit 1; }
+
+      - name: Descompactar projeto
+        run: unzip -o nexus-project.zip -d project
+
+      # Trava de segurança: a versão digitada tem de ser a do zip (senão o Nexus se confundiria ao atualizar).
+      - name: Conferir a versão
+        env:
+          VERSAO: ${{ inputs.versao }}
+        run: |
+          V=$(grep -oP 'versionName = "\K[^"]+' project/app/build.gradle.kts)
+          echo "Versão dentro do nexus-project.zip: $V | versão digitada: $VERSAO"
+          if [ "$V" != "$VERSAO" ]; then
+            echo "::error::A versão digitada ($VERSAO) não é a do nexus-project.zip ($V). Corrija e rode de novo."
+            exit 1
+          fi
+
+      - name: Compilar
+        working-directory: project
+        env:
+          NEXUS_KEYSTORE_PATH: ${{ runner.temp }}/nexus-release.keystore
+          NEXUS_KEY_PASSWORD: ${{ secrets.NEXUS_KEY_PASSWORD }}
+        run: gradle assembleDebug --no-daemon
+
+      - name: Conferir a assinatura do APK
+        continue-on-error: true
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs project/app/build/outputs/apk/debug/*.apk | grep -i "SHA-256\|Signer #1 certificate DN"
+
+      - name: Publicar a Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSAO: ${{ inputs.versao }}
+          NOTAS: ${{ inputs.notas }}
+        run: |
+          cp project/app/build/outputs/apk/debug/*.apk "Nexus-${VERSAO}.apk"
+          gh release create "v${VERSAO}" "Nexus-${VERSAO}.apk" \
+            --title "Nexus ${VERSAO}" \
+            --notes "$NOTAS" \
+            --target "${{ github.sha }}"
